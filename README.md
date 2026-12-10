@@ -1,45 +1,50 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# ShiGeCi — приложение для изучения китайского
 
-# Run and deploy your AI Studio app
+React/Vite PWA с карточками, прописями, FSRS-повторениями, тестами и мини-играми. Локальный API на Express и PostgreSQL хранит аккаунты, прогресс и решения по подпискам.
 
-This contains everything you need to run your app locally.
+## Запуск через Docker
 
-View your app in AI Studio: https://ai.studio/apps/dfcf8161-18e5-48b0-96d7-9157af19cccd
+1. Скопируйте `.env.example` в `.env`. Задайте длинные уникальные `ADMIN_PASSWORD` и `DB_PASSWORD`.
+2. Выполните `docker compose up --build -d`.
+3. Откройте <http://127.0.0.1:3001>. Администратор входит с `ADMIN_LOGIN` и `ADMIN_PASSWORD` из `.env`.
 
-## Run Locally
+Данные PostgreSQL хранятся в именованном томе `postgres_data`. Контейнеры слушают только `127.0.0.1`. После изменения кода повторите `docker compose up --build -d`.
 
-**Prerequisites:** Node.js 24 LTS and npm.
+## Запуск с установленным PostgreSQL
 
+1. Создайте базу `shigeci` и пользователя, укажите строку подключения в `DATABASE_URL` файла `.env`.
+2. `npm ci`, затем `npm run build` и `npm run api`.
+3. Откройте <http://127.0.0.1:3001>.
 
-1. Install dependencies:
-   `npm install`
-2. Run the app:
-   `npm run dev`
+Для разработки запускайте `npm run dev` в отдельном терминале: Vite откроется на <http://127.0.0.1:3000> и перенаправит `/api` на порт 3001. Нужен запущенный API.
 
-Open http://localhost:3000. The current app runs entirely in the browser;
-no Gemini API key or backend is required.
+Схема БД создаётся при старте сервера из `server/schema.sql`. `ADMIN_LOGIN` и `ADMIN_PASSWORD` создают первого администратора. Существующий пароль администратора при перезапуске не меняется; его можно изменить в личном кабинете.
 
-## Verify and build
+## Социальный доступ
+
+- После регистрации доступны 30 новых слов без ограничения по дням. Уже открытые слова и повторения сохраняются.
+- Полный доступ: Telegram и Instagram **или** TikTok. Для Instagram/TikTok администратор вручную подтверждает подписку, лайк и комментарий с кодом под заданным постом.
+- Все три площадки открывают подборку «Путешествие» в личном кабинете.
+- Ссылки на канал, страницы и посты задаются в админке. Пока их нет, отправка заявок на площадку отключена.
+- Кнопка «Проверить автоматически» в админке запускает пробную проверку и записывает результат, но сама не выдаёт доступ. Telegram проверяется через Bot API при наличии `TELEGRAM_BOT_TOKEN`, `TELEGRAM_BOT_USERNAME` и ID канала. Instagram-комментарий проверяется через Meta Graph API при наличии `INSTAGRAM_ACCESS_TOKEN` и ID поста. Для подписки и лайка Instagram и для TikTok возвращается «недоступно через API».
+
+Полный сценарий и ограничения описаны в [docs/social-access.md](docs/social-access.md). Социальные ссылки и токены можно добавить позже без изменения кода. Токены храните только в `.env`, который исключён из Git.
+
+## Проверки
 
 ```sh
 npm run lint
 npm run build
-npm run preview
+node scripts/test-social-api.mjs
 ```
 
-`lint` checks TypeScript types. The production build is written to `dist/`.
-Use `npm ci` for subsequent installs from `package-lock.json`; `bun.lock`
-is retained from the original AI Studio export and is not the npm lockfile.
+Последняя команда требует запущенных API и тестовой базы; она создаёт временные аккаунты и очищает их после проверки.
 
-## Project overview
+## Структура
 
-- React, TypeScript, Vite, Tailwind CSS and an installable PWA.
-- HSK 1–6 vocabulary in `public/data`, FSRS review scheduling, writing practice,
-  tone training and ten mini-games.
-- Progress and settings use localStorage; vocabulary and stroke data use IndexedDB.
-- Speech uses browser/system voices. Stroke data and web fonts need an initial
-  network connection before they can be cached for offline use.
-- `src/App.tsx` coordinates screens; `src/components` contains the UI;
-  `src/services` contains storage, vocabulary loading, speech and review scheduling.
+- `src/App.tsx` — сценарии обучения и лимит бесплатных слов.
+- `src/components/AccountPanel.tsx` — кабинет и админка.
+- `server/index.mjs`, `server/schema.sql` — API и PostgreSQL.
+- `public/data` — словарь HSK 1–6; прогресс также сохраняется локально для работы PWA и синхронизируется с аккаунтом.
+
+Ограничение новых слов работает в обычном интерфейсе и учёте на сервере. Поскольку словарь входит в публичную сборку и репозиторий, это мотивационный доступ, а не защита содержимого от технически подготовленного пользователя.

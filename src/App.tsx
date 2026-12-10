@@ -9,9 +9,11 @@ import {
   Sun,
   WifiOff,
   X,
+  UserRound,
 } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DashboardView } from './components/DashboardView';
+import { AccountPanel } from './components/AccountPanel';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { QuizSession } from './components/QuizSession';
@@ -44,6 +46,7 @@ import {
   type StudyQueueItem,
 } from './services/fsrsEngine';
 import { loadHskLevels } from './services/hskLoader';
+import { api, type AccountState } from './services/socialAccess';
 import {
   createBackupPayload,
   DEFAULT_DAILY_STATS,
@@ -68,6 +71,7 @@ import type {
   WordProgress,
 } from './types/vocab';
 import { stripPinyinTones } from './utils/tones';
+import { classifyWordTopic } from './utils/topics';
 
 interface ToastMessage {
   id: number;
@@ -134,6 +138,9 @@ export default function App() {
   const [dailyStats, setDailyStats] = useState<DailyStats>(() => loadDailyStats());
   const [progressMap, setProgressMap] = useState<Record<string, WordProgress>>(() => loadProgress());
   const [customWords, setCustomWords] = useState<VocabWord[]>(() => loadCustomWords());
+  const [account, setAccount] = useState<AccountState | null>(null);
+  const [showAccount, setShowAccount] = useState(false);
+  const [accountError, setAccountError] = useState('');
 
   const [activeTab, setActiveTab] = useState<NavTab>(initialUI.activeTab);
   const [sessionKey, setSessionKey] = useState(() => initialUI.sessionKey ??
@@ -159,6 +166,9 @@ export default function App() {
   const [levelLoadError, setLevelLoadError] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const fetchSeqRef = useRef(0);
+  const accountIdRef = useRef<string | null>(null);
+  const serverSyncReadyRef = useRef(false);
+  const serverSaveChainRef = useRef<Promise<unknown>>(Promise.resolve());
 
   const t = useMemo(() => getTranslations(settings.language), [settings.language]);
 
@@ -187,6 +197,56 @@ export default function App() {
   const showToast = useCallback((text: string, tone: ToastMessage['tone'] = 'info') => {
     setToast({ id: Date.now(), text, tone });
   }, []);
+
+  const refreshAccount = useCallback(async () => {
+    try {
+      const next = await api<AccountState>('/me');
+      if (next.user?.id !== accountIdRef.current) {
+        serverSyncReadyRef.current = false;
+        accountIdRef.current = next.user?.id || null;
+        setSessionQueue(null);
+        setQuizWords(null);
+        if (next.user) {
+          const remote = await api<{ progress: Record<string, WordProgress>; dailyStats: DailyStats; customWords: VocabWord[] } | null>('/learning');
+          if (remote) {
+            setProgressMap(remote.progress);
+            setDailyStats(remote.dailyStats);
+            setCustomWords(remote.customWords);
+          } else if (!localStorage.getItem('shigeci_migrated_account_v1')) {
+            await api('/learning/import', 'POST', { progress: loadProgress(), dailyStats: loadDailyStats(), customWords: loadCustomWords() });
+            localStorage.setItem('shigeci_migrated_account_v1', next.user.id);
+          } else {
+            setProgressMap({});
+            setDailyStats({ ...DEFAULT_DAILY_STATS, date: getLocalDateString() });
+            setCustomWords([]);
+          }
+          if (!localStorage.getItem('shigeci_migrated_account_v1')) localStorage.setItem('shigeci_migrated_account_v1', next.user.id);
+          serverSyncReadyRef.current = true;
+        }
+      }
+      setAccount(next);
+      setAccountError('');
+    } catch (error) {
+      setAccountError(error instanceof Error ? error.message : 'Сервер недоступен');
+    }
+  }, []);
+
+  useEffect(() => { void refreshAccount(); }, [refreshAccount]);
+  useEffect(() => {
+    const timer = window.setInterval(() => void refreshAccount(), 60_000);
+    const onVisible = () => { if (document.visibilityState === 'visible') void refreshAccount(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); };
+  }, [refreshAccount]);
+
+  useEffect(() => {
+    if (!serverSyncReadyRef.current || !account?.user) return;
+    const userId = account.user.id;
+    const payload = { progress: progressMap, dailyStats, customWords };
+    serverSaveChainRef.current = serverSaveChainRef.current.then(async () => {
+      if (accountIdRef.current === userId) await api('/learning', 'PUT', payload);
+    }).catch(() => setAccountError('Не удалось сохранить прогресс на сервере'));
+  }, [progressMap, dailyStats, customWords, account?.user]);
 
   useEffect(() => {
     if (!toast) return;
@@ -230,7 +290,10 @@ export default function App() {
     const result = await loadHskLevels(levels, forceRefresh);
     if (seq !== fetchSeqRef.current) return;
 
-    setLevelWords(result.words);
+    const loadedIds = new Set(result.words.map((word) => word.id));
+    setLevelWords(levels.includes(1)
+      ? [...result.words, ...STARTER_HSK1_WORDS.filter((word) => !loadedIds.has(word.id))]
+      : result.words);
     setLevelSource(result.source);
     if (result.error) {
       setLevelLoadError(result.error);
@@ -329,9 +392,38 @@ export default function App() {
     setSessionQueue(queue);
   }, [sessionKey]);
 
-  const handleStartSession = (extraNew: boolean = false) => {
+  const claimWords = useCallback(async (words: VocabWord[]): Promise<VocabWord[] | null> => {
+    if (!account?.user) {
+      setShowAccount(true);
+      showToast('Войдите в аккаунт, чтобы изучать слова', 'info');
+      return null;
+    }
+    try {
+      const result = await api<{ accepted: string[]; used: number; full: boolean }>('/words/claim', 'POST', { ids: words.map((word) => word.id) });
+      const accepted = new Set(result.accepted);
+      await refreshAccount();
+      if (accepted.size < words.length) {
+        setShowAccount(true);
+        showToast('Бесплатные 30 новых слов открыты. Подтвердите подписки для продолжения.', 'info');
+      }
+      return words.filter((word) => accepted.has(word.id));
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Ошибка сервера', 'warning');
+      return null;
+    }
+  }, [account?.user, refreshAccount, showToast]);
+
+  const visibleWords = useMemo(() => {
+    if (account?.access?.full) return levelWords;
+    const loadedIds = new Set(levelWords.map((word) => word.id));
+    const starterIds = [...new Set([...STARTER_HSK1_WORDS.filter((word) => loadedIds.has(word.id)), ...levelWords].map((word) => word.id))].slice(0, 30);
+    const visible = new Set([...starterIds, ...(account?.unlockedIds || []), ...Object.keys(progressMap)]);
+    return levelWords.filter((word) => visible.has(word.id));
+  }, [account?.access?.full, account?.unlockedIds, levelWords, progressMap]);
+
+  const handleStartSession = async (extraNew: boolean = false) => {
     const queue = buildDailySessionQueue(
-      levelWords,
+      visibleWords,
       customWords,
       progressMap,
       settings.dailyNewLimit,
@@ -345,39 +437,50 @@ export default function App() {
       return;
     }
 
+    const accepted = await claimWords(queue.filter((item) => item.isNew).map((item) => item.word));
+    if (accepted === null) return;
+    const allowed = new Set(accepted.map((word) => word.id));
+    const allowedQueue = queue.filter((item) => !item.isNew || allowed.has(item.word.id));
+    if (allowedQueue.length === 0) return;
+
     setQuizWords(null);
     setShowTonesTrainer(false);
-    startStudyQueue(queue);
+    startStudyQueue(allowedQueue);
     setActiveTab('today');
   };
 
   const handleStartTopicPack = useCallback(
-    (packWords: VocabWord[]) => {
+    async (packWords: VocabWord[]) => {
       if (packWords.length === 0) return;
-      const queue: StudyQueueItem[] = packWords.map((word) => {
+      const accepted = await claimWords(packWords.filter((word) => !progressMap[word.id]));
+      if (accepted === null) return;
+      const allowed = new Set(accepted.map((word) => word.id));
+      const queue: StudyQueueItem[] = packWords.filter((word) => progressMap[word.id] || allowed.has(word.id)).map((word) => {
         const prog = progressMap[word.id];
         const isNew = !prog || (prog.card.state === State.New && prog.card.reps === 0);
         return { word, isNew };
       });
       setQuizWords(null);
       setShowTonesTrainer(false);
-      startStudyQueue(queue);
+      if (queue.length) startStudyQueue(queue);
       setActiveTab('today');
     },
-    [progressMap, startStudyQueue]
+    [progressMap, startStudyQueue, claimWords]
   );
 
-  const handleStartQuiz = useCallback((wordsToQuiz: VocabWord[]) => {
+  const handleStartQuiz = useCallback(async (wordsToQuiz: VocabWord[]) => {
     if (wordsToQuiz.length === 0) return;
+    const accepted = await claimWords(wordsToQuiz);
+    if (!accepted?.length) return;
     setSessionQueue(null);
     setShowTonesTrainer(false);
-    setQuizWords(wordsToQuiz);
+    setQuizWords(accepted);
     setActiveTab('today');
-  }, []);
+  }, [claimWords]);
 
   const handleStartQuickQuiz = useCallback(() => {
     const queue = buildDailySessionQueue(
-      levelWords,
+      visibleWords,
       customWords,
       progressMap,
       Math.max(5, settings.dailyNewLimit),
@@ -388,7 +491,7 @@ export default function App() {
     const words =
       queue.length > 0
         ? queue.map((q) => q.word).slice(0, settings.dailyNewLimit)
-        : [...customWords, ...levelWords].slice(0, settings.dailyNewLimit);
+        : [...customWords, ...visibleWords].slice(0, settings.dailyNewLimit);
 
     if (words.length === 0) {
       showToast(t.toasts.noCardsDue, 'info');
@@ -396,7 +499,7 @@ export default function App() {
     }
     handleStartQuiz(words);
   }, [
-    levelWords,
+    visibleWords,
     customWords,
     progressMap,
     settings.dailyNewLimit,
@@ -669,6 +772,15 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowAccount(true)}
+              className="glass-subtle inline-flex h-10 items-center gap-1.5 rounded-xl px-3 text-xs font-bold text-slate-700 dark:text-slate-200"
+              title="Личный кабинет"
+            >
+              <UserRound className="h-4 w-4" />
+              <span className="hidden sm:inline">{account?.user?.login || 'Войти'}</span>
+            </button>
             <PWAInstallButton compact t={t.pwa} closeLabel={t.common.close} />
             <button
               type="button"
@@ -725,7 +837,7 @@ export default function App() {
                 distractorPool={
                   quizWords.every((w) => w.id.startsWith('radical-'))
                     ? RADICAL_BRICK_WORDS
-                    : [...customWords, ...levelWords]
+                    : [...customWords, ...visibleWords]
                 }
                 progressMap={progressMap}
                 settings={settings}
@@ -745,7 +857,7 @@ export default function App() {
                 key={sessionKey}
                 sessionKey={sessionKey}
                 queue={sessionQueue}
-                vocabWords={[...customWords, ...levelWords]}
+                vocabWords={[...customWords, ...visibleWords]}
                 progressMap={progressMap}
                 settings={settings}
                 t={t}
@@ -768,7 +880,7 @@ export default function App() {
                 dueCount={dueCount}
                 masteredCount={masteredCount}
                 totalLearnedCount={totalLearnedCount}
-                activeLevelWordCount={levelWords.length}
+                activeLevelWordCount={visibleWords.length}
                 activeLevelSource={levelSource}
                 levelLoadError={levelLoadError}
                 t={t}
@@ -787,7 +899,7 @@ export default function App() {
 
           {activeTab === 'topics' && (
             <TopicsView
-              words={levelWords}
+              words={visibleWords}
               customWords={customWords}
               progressMap={progressMap}
               settings={settings}
@@ -803,7 +915,7 @@ export default function App() {
 
           {activeTab === 'vocabulary' && (
             <VocabularyView
-              words={levelWords}
+              words={visibleWords}
               customWords={customWords}
               progressMap={progressMap}
               settings={settings}
@@ -819,7 +931,7 @@ export default function App() {
           {activeTab === 'writing' && (
             <WritingStudioView
               initialWord={writingSeedWord}
-              words={levelWords}
+              words={visibleWords}
               settings={settings}
               t={t}
               onSpeak={handleSpeak}
@@ -852,6 +964,9 @@ export default function App() {
       {saveFailed && <div role="alert" className="fixed top-2 inset-x-2 z-[90] mx-auto max-w-lg rounded-xl bg-amber-100 p-3 text-amber-950">
         {settings.language === 'ru' ? 'Прогресс не сохранён на устройстве. Скачайте копию до закрытия вкладки.' : 'Progress could not be saved. Download a backup before closing this tab.'}
         <button className="ml-2 underline" onClick={handleExportBackup}>{settings.language === 'ru' ? 'Скачать копию' : 'Download backup'}</button>
+      </div>}
+      {accountError && <div role="alert" className="fixed top-2 inset-x-2 z-[89] mx-auto max-w-lg rounded-xl bg-amber-100 p-3 text-sm text-amber-950">
+        Сервер аккаунтов недоступен: {accountError}. <button className="underline" onClick={() => void refreshAccount()}>Повторить</button>
       </div>}
       {toast && (
         <div
@@ -920,7 +1035,7 @@ export default function App() {
               language={settings.language}
               initialShowPinyin={settings.showPinyin}
               initialToneColors={settings.toneColorsEnabled}
-              vocabWords={[...customWords, ...levelWords]}
+              vocabWords={[...customWords, ...visibleWords]}
               t={t}
               onSpeak={handleSpeak}
               onSpeakEnglish={handleSpeakEnglish}
@@ -936,7 +1051,7 @@ export default function App() {
         >
           <ActiveGameHost
             activeGame={activeGame}
-            vocabWords={[...customWords, ...levelWords]}
+            vocabWords={[...customWords, ...visibleWords]}
             language={settings.language}
             isDark={settings.theme === 'dark'}
             toneColorsEnabled={settings.toneColorsEnabled}
@@ -946,6 +1061,12 @@ export default function App() {
           />
         </ErrorBoundary>
       )}
+      {showAccount && account && <AccountPanel state={account} onRefresh={refreshAccount} onClose={() => setShowAccount(false)} onOpenBonus={() => {
+        setShowAccount(false);
+        const travelWords = levelWords.filter((word) => classifyWordTopic(word) === 'travel').slice(0, 20);
+        if (travelWords.length) void handleStartTopicPack(travelWords);
+        else showToast('В выбранных уровнях пока нет слов для подборки «Путешествие»', 'info');
+      }} />}
     </div>
   );
 }

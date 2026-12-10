@@ -1,0 +1,29 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: shigeci
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      POSTGRES_DB: shigeci
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5434:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shigeci -d shigeci"]
+      interval: 5s
+      retries: 12
+  app:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://shigeci:${DB_PASSWORD:?set DB_PASSWORD in .env}@db:5432/shigeci
+      PORT: 3001
+      HOST: 0.0.0.0
+    ports:
+      - "127.0.0.1:3001:3001"
+    depends_on:
+      db:
+        condition: service_healthy
+volumes:
+  postgres_data:
